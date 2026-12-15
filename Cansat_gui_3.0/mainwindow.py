@@ -1,476 +1,375 @@
+"""
+J-CANSAT Ground Station - GUI 3.1 (Mirai Innovation)
+
+Formato de datos esperado por serial (115200 baud), una línea CSV por lectura,
+igual que Cansat_arduino2.0.ino:
+    magX,magY,magZ, gyroX,gyroY,gyroZ, accX,accY,accZ, presion,temp,altitud, lat,lon, bateria
+
+Cambios v3.1:
+- Mapa: tkintermapview >= 1.32 con User-Agent propio (OpenStreetMap bloquea
+  con 403 a la versión 1.29 y su User-Agent genérico).
+- Mapa fijo en Valle de Bravo con marcador (no sigue al GPS).
+- Corrige gráficas: datos[3:6] = giroscopio, datos[6:9] = acelerómetro.
+- Unidades correctas (hPa, °C, m, %).
+- Toda la interfaz se escala a la resolución de pantalla (Windows y Mac).
+- El hilo serial ya no toca la interfaz directamente (Tkinter no es thread-safe).
+- Rutas de imágenes relativas al script (se puede ejecutar desde cualquier carpeta).
+"""
+
+import io
+import os
+import queue
+import random
+import threading
 import tkinter as tk
+from tkinter import ttk
+
+import matplotlib.figure as mpl_fig
+import serial
+import serial.tools.list_ports
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from PIL import Image, ImageTk
 from tkintermapview import TkinterMapView
-import matplotlib.figure as mpl_fig
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-import numpy as np
-import io
-from tkinter import ttk  # Importación para Combobox
-import serial.tools.list_ports  # Importación para listar puertos COM
-import threading
-import queue
-import random  # Importación para generar datos aleatorios
+
+APP_NAME = "JCansat-GroundStation/3.1 (Mirai Innovation)"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BAUDRATE = 115200
+
+# Posición FIJA del mapa: Valle de Bravo (la misma que usaba CANSATANUIES).
+LAT_FIJA = 19.16018
+LON_FIJA = -100.13440
+ZOOM_FIJO = 15
+
+# Coordenadas de diseño: el fondo by.png es 3840x2160 y todo se coloca
+# sobre esa referencia y luego se escala a la pantalla real.
+RES_DISENO = (3840, 2160)
 
 # -------------------------------------------------------------------------------
-# Funciones auxiliares
+# Estado global
 # -------------------------------------------------------------------------------
+ser = None
+hilo_serial_activo = False
+modo_simulacion = False
+cola_datos = queue.Queue()          # líneas parseadas (listas de floats) del hilo serial
+sim_t = 0.0
 
-def ajustar_a_resolucion(x, y, width, height, target_res, current_res):
-    prop_x = current_res[0] / target_res[0]
-    prop_y = current_res[1] / target_res[1]
-    return int(x * prop_x), int(y * prop_y), int(width * prop_x), int(height * prop_y)
-
-def cerrar(event):
-    root.destroy()
-
-def crear_figura():
-    # Crear una figura de matplotlib usando bajo nivel con un tamaño más pequeño
-    fig = mpl_fig.Figure(figsize=(4, 3), dpi=100)  # Reducir el tamaño de la figura
-    fig.patch.set_alpha(0)  # Establecer la transparencia del fondo de la figura
-    ax = fig.add_axes([0.1, 0.1, 0.8, 0.8])  # Ajustar el tamaño del área del gráfico
-    return fig, ax
+HIST = 20
+mag_hist = ([], [], [])
+gyro_hist = ([], [], [])
+acc_hist = ([], [], [])
 
 
+# -------------------------------------------------------------------------------
+# Utilidades de escala
+# -------------------------------------------------------------------------------
+def esc(x, y, w, h):
+    """Convierte coordenadas de diseño (4K) a la pantalla actual."""
+    px = screen_width / RES_DISENO[0]
+    py = screen_height / RES_DISENO[1]
+    return int(x * px), int(y * py), max(1, int(w * px)), max(1, int(h * py))
+
+
+def fuente(tam_4k):
+    """Tamaño de fuente proporcional a la pantalla (tam_4k es el tamaño en 4K)."""
+    return max(8, int(tam_4k * screen_height / RES_DISENO[1]))
+
+
+# -------------------------------------------------------------------------------
+# Puerto serial
+# -------------------------------------------------------------------------------
 def listar_puertos():
-    return [port.device for port in serial.tools.list_ports.comports()]
+    return [p.device for p in serial.tools.list_ports.comports()]
+
 
 def actualizar_puertos():
     puertos = listar_puertos()
-    combobox_puertos['values'] = puertos
+    combobox_puertos["values"] = puertos
     if puertos:
         combobox_puertos.set(puertos[0])
+    else:
+        combobox_puertos.set("")
+
+
+def mostrar_aviso(texto, ms=2500):
+    v = tk.Toplevel(root)
+    v.title("J-CANSAT")
+    v.geometry("320x100")
+    v.attributes("-topmost", True)
+    tk.Label(v, text=texto, font=("Helvetica", 14)).pack(expand=True, padx=10, pady=10)
+    v.after(ms, v.destroy)
+
 
 def conectar():
-    global ser, map_widget
-    seleccionado = combobox_puertos.get()
+    global ser, hilo_serial_activo
+    puerto = combobox_puertos.get()
+    if not puerto:
+        mostrar_aviso("Selecciona un puerto")
+        return
+    if modo_simulacion:
+        detener_simulacion()
     try:
-        ser = serial.Serial(seleccionado, 115200)
-        # #print(f"Conectado al puerto: {seleccionado}")
-        
-        # Mostrar ventana emergente de "Conexión Exitosa"
-        ventana_exito = tk.Toplevel(root)
-        ventana_exito.title("¡Conexión Exitosa!")
-        ventana_exito.geometry("300x100")
-        
-        label_exito = tk.Label(ventana_exito, text="¡Conexión Exitosa!", font=("Helvetica", 16))
-        label_exito.pack(pady=20)
-        
-        # Hacer que la ventana desaparezca después de 3 segundos
-        ventana_exito.after(3000, ventana_exito.destroy)
-        
-        # Cambiar el texto del botón a "Desconectar" y configurar su comando a desconectar()
-        btn_conectar.config(text="Desconectar", command=desconectar)
-        
-        # Iniciar la recepción de datos en un hilo separado
-        thread = threading.Thread(target=leer_puerto_serie)
-        thread.daemon = True  # Permite que el hilo termine cuando se cierre la aplicación
-        thread.start()
-        
-        # Actualizar la posición del mapa después de conectar
-        latitud = 4.636356
-        longitud = -74.06477
-        map_widget.set_position(latitud, longitud)
-        map_widget.set_zoom(12)
-        
+        ser = serial.Serial(puerto, BAUDRATE, timeout=1)
     except Exception as e:
-        print(f"Error al conectar al puerto: {seleccionado}\n{e}")
+        print(f"Error al conectar al puerto {puerto}: {e}")
+        mostrar_aviso(f"No se pudo abrir {puerto}")
+        return
+
+    mostrar_aviso("¡Conexión exitosa!")
+    btn_conectar.config(text="Desconectar", command=desconectar)
+    hilo_serial_activo = True
+    threading.Thread(target=leer_puerto_serie, daemon=True).start()
+
 
 def desconectar():
-    global ser
+    global ser, hilo_serial_activo
+    hilo_serial_activo = False
     try:
         if ser and ser.is_open:
             ser.close()
-            #print("Desconectado del puerto")
     except Exception as e:
-        print(f"Error al desconectar del puerto: {e}")
-        
-    # Cambiar el texto del botón a "Conectar" y configurar su comando a conectar()
+        print(f"Error al desconectar: {e}")
+    ser = None
     btn_conectar.config(text="Conectar", command=conectar)
 
+
 def leer_puerto_serie():
-    global ser, queue_grafica1, queue_grafica2, queue_grafica3, label_dato_11, label_dato_15
-    
-    while ser and ser.is_open:
+    """Corre en un hilo aparte: sólo lee y parsea, nunca toca widgets."""
+    while hilo_serial_activo and ser is not None:
         try:
-            if ser.in_waiting > 0:
-                linea = ser.readline().decode('utf-8').strip()
-                datos = linea.split(',')
-                if len(datos) >= 15:
-                    data1 = [float(datos[0]), float(datos[1]), float(datos[2])]
-                    data2 = [float(datos[3]), float(datos[4]), float(datos[5])]
-                    data3 = [float(datos[6]), float(datos[7]), float(datos[8])]
-                    
-                    queue_grafica1.put(data1)
-                    queue_grafica2.put(data2)
-                    queue_grafica3.put(data3)
-
-                    # Actualizar el label de Pressure (dato 10)
-                    root.after(0, lambda val=datos[9]: label_dato_10.config(text=f"{val}"+"C"))
-                    # Actualizar el label de temperatura (dato 11)
-                    root.after(0, lambda val=datos[10]: label_dato_11.config(text=f"{val}"))
-                    # Actualizar el label de altitude (dato 12)
-                    root.after(0, lambda val=datos[11]: label_dato_12.config(text=f"{val}"))
-                    # Actualizar el label de latitude (dato 13)
-                    root.after(0, lambda val=datos[12]: label_dato_13.config(text=f"{val}"))
-                    # Actualizar el label de longitud (dato 14)
-                    root.after(0, lambda val=datos[13]: label_dato_14.config(text=f"{val}"))
-                    # Actualizar el label del battery (dato 15)
-                    root.after(0, lambda val=datos[14]: label_dato_15.config(text=f"{val}"))
-                    # Dentro de leer_puerto_serie
-                   
-
-                    #print(f"Dato 11: {datos[10]}, Dato 15: {datos[14]}")  # Imprimir los datos actualizados para las etiquetas
-
-                    #print(datos)
+            linea = ser.readline().decode("utf-8", errors="ignore").strip()
         except Exception as e:
-            print(f"Error al recibir datos: {e}")
+            if hilo_serial_activo:  # si no, es que el usuario desconectó
+                print(f"Error leyendo serial: {e}")
+            break
+        if not linea:
+            continue
+        partes = linea.split(",")
+        if len(partes) < 15:
+            continue  # mensajes de arranque del Arduino, líneas cortadas, etc.
+        try:
+            cola_datos.put([float(p) for p in partes[:15]])
+        except ValueError:
+            continue
+    if hilo_serial_activo:
+        try:
+            root.after(0, desconectar_si_se_cayo)
+        except RuntimeError:
+            pass  # la ventana ya se cerró
+
+
+def desconectar_si_se_cayo():
+    if hilo_serial_activo:
+        desconectar()
+        mostrar_aviso("Se perdió la conexión")
+
+
 # -------------------------------------------------------------------------------
-# Función para simular la recepción de datos
+# Simulación (sin CanSat conectado)
 # -------------------------------------------------------------------------------
 def iniciar_simulacion():
-    global modo_simulacion
+    global modo_simulacion, sim_t
+    if ser is not None:
+        desconectar()
     modo_simulacion = True
-    # Cambiar el texto del botón de simulación a "Detener Simulación" y configurar su comando a detener_simulacion()
+    sim_t = 0.0
     btn_simulacion.config(text="Detener Simulación", command=detener_simulacion)
-    # Iniciar la generación de datos simulados
     simular_datos()
+
 
 def detener_simulacion():
     global modo_simulacion
     modo_simulacion = False
-    # Cambiar el texto del botón de simulación a "Iniciar Simulación" y configurar su comando a iniciar_simulacion()
     btn_simulacion.config(text="Iniciar Simulación", command=iniciar_simulacion)
 
+
 def simular_datos():
-    if modo_simulacion:
-        # Generar datos simulados para las tres gráficas
-        data1 = [random.uniform(-1, 1), random.uniform(-1, 1), random.uniform(-1, 1)]
-        data2 = [random.uniform(-10, 10), random.uniform(-10, 10), random.uniform(-10, 10)]
-        data3 = [random.uniform(-180, 180), random.uniform(-180, 180), random.uniform(-180, 180)]
-        
-        queue_grafica1.put(data1)
-        queue_grafica2.put(data2)
-        queue_grafica3.put(data3)
-        
-        # También puedes simular otros valores que actualizan los labels
-        root.after(0, lambda val=random.uniform(20, 30): label_dato_11.config(text=f"{val:.2f}°C"))
-        root.after(0, lambda val=random.uniform(900, 1100): label_dato_10.config(text=f"{val:.2f} hPa"))
-        root.after(0, lambda val=random.uniform(0, 1000): label_dato_12.config(text=f"{val:.2f} m"))
-        root.after(0, lambda val=random.uniform(0, 100): label_dato_15.config(text=f"{val:.2f}%"))
-        
-        # Programar la siguiente simulación después de 100 ms
-        root.after(200, simular_datos)
+    global sim_t
+    if not modo_simulacion:
+        return
+    sim_t += 1
+    altitud = max(0.0, 500 - 2.5 * sim_t)
+    presion = 1013.25 * (1 - altitud / 44330) ** 5.255
+    datos = (
+        [random.uniform(-40, 40) for _ in range(3)]          # mag (uT)
+        + [random.uniform(-180, 180) for _ in range(3)]      # gyro (dps)
+        + [random.uniform(-10, 10) for _ in range(3)]        # acc (m/s2)
+        + [presion, random.uniform(20, 30), altitud, LAT_FIJA, LON_FIJA, max(0, 100 - sim_t * 0.05)]
+    )
+    cola_datos.put(datos)
+    root.after(500, simular_datos)
 
-def update_grafica1():
-    if not queue_grafica1.empty():
-        data = queue_grafica1.get()
-        xdata.append(data[0])
-        ydata.append(data[1])
-        zdata.append(data[2])
-        
-        if len(xdata) > 20:
-            xdata.pop(0)
-        if len(ydata) > 20:
-            ydata.pop(0)
-        if len(zdata) > 20:
-            zdata.pop(0)
-        
-        ax1.clear()
-        ax1.fill_between(range(len(xdata)), xdata, alpha=0.3, label='X Mag', color='blue')
-        ax1.fill_between(range(len(ydata)), ydata, alpha=0.3, label='Y Mag', color='green')
-        ax1.fill_between(range(len(zdata)), zdata, alpha=0.3, label='Z Mag', color='red')
-        ax1.legend()
-        
-        ax1.autoscale()  # Autoescalar los ejes
-
-        canvas = FigureCanvasAgg(fig1)
-        buf = io.BytesIO()
-        canvas.print_png(buf)
-        buf.seek(0)
-
-        grafica_image = Image.open(buf)
-        grafica_photo = ImageTk.PhotoImage(grafica_image)
-        grafica_label1.config(image=grafica_photo)
-        grafica_label1.image = grafica_photo
-    
-    root.after(200, update_grafica1)
-
-def update_grafica2():
-    if not queue_grafica2.empty():
-        data = queue_grafica2.get()
-        xdata2.append(data[0])
-        ydata2.append(data[1])
-        zdata2.append(data[2])
-        
-        if len(xdata2) > 20:
-            xdata2.pop(0)
-        if len(ydata2) > 20:
-            ydata2.pop(0)
-        if len(zdata2) > 20:
-            zdata2.pop(0)
-        
-        ax2.clear()
-        ax2.fill_between(range(len(xdata2)), xdata2, alpha=0.3, label='X Acc', color='blue')
-        ax2.fill_between(range(len(ydata2)), ydata2, alpha=0.3, label='Y Acc', color='green')
-        ax2.fill_between(range(len(zdata2)), zdata2, alpha=0.3, label='Z Acc', color='red')
-        ax2.legend()
-        
-        ax2.autoscale()  # Autoescalar los ejes
-
-        canvas = FigureCanvasAgg(fig2)
-        buf = io.BytesIO()
-        canvas.print_png(buf)
-        buf.seek(0)
-
-        grafica_image = Image.open(buf)
-        grafica_photo = ImageTk.PhotoImage(grafica_image)
-        grafica_label2.config(image=grafica_photo)
-        grafica_label2.image = grafica_photo
-    
-    root.after(200, update_grafica2)
-
-
-def update_grafica3():
-    if not queue_grafica3.empty():
-        data = queue_grafica3.get()
-        xdata3.append(data[0])
-        ydata3.append(data[1])
-        zdata3.append(data[2])
-        
-        if len(xdata3) > 20:
-            xdata3.pop(0)
-        if len(ydata3) > 20:
-            ydata3.pop(0)
-        if len(zdata3) > 20:
-            zdata3.pop(0)
-        
-        ax3.clear()
-        ax3.fill_between(range(len(xdata3)), xdata3, alpha=0.3, label='X Gyro', color='blue')
-        ax3.fill_between(range(len(ydata3)), ydata3, alpha=0.3, label='Y Gyro', color='green')
-        ax3.fill_between(range(len(zdata3)), zdata3, alpha=0.3, label='Z Gyro', color='red')
-        ax3.legend()
-        
-        ax3.autoscale()  # Autoescalar los ejes
-
-        canvas = FigureCanvasAgg(fig3)
-        buf = io.BytesIO()
-        canvas.print_png(buf)
-        buf.seek(0)
-
-        grafica_image = Image.open(buf)
-        grafica_photo = ImageTk.PhotoImage(grafica_image)
-        grafica_label3.config(image=grafica_photo)
-        grafica_label3.image = grafica_photo
-    
-    root.after(200, update_grafica3)
 
 # -------------------------------------------------------------------------------
-# Configuración inicial de la ventana principal
+# Procesamiento en el hilo principal
 # -------------------------------------------------------------------------------
+def procesar_datos():
+    ultimo = None
+    while not cola_datos.empty():
+        d = cola_datos.get()
+        ultimo = d
+        agregar(mag_hist, d[0:3])
+        agregar(gyro_hist, d[3:6])
+        agregar(acc_hist, d[6:9])
+    if ultimo is not None:
+        presion, temp, alt, _lat, _lon, bat = ultimo[9:15]  # lat/lon se ignoran: mapa fijo
+        label_temp.config(text=f"{temp:.1f} °C")
+        label_pres.config(text=f"{presion:.1f} hPa")
+        label_alt.config(text=f"{alt:.1f} m")
+        label_bat.config(text=f"{bat:.0f} %")
+        dibujar(fig_mag, ax_mag, label_g_mag, mag_hist, "Mag")
+        dibujar(fig_gyro, ax_gyro, label_g_gyro, gyro_hist, "Gyro")
+        dibujar(fig_acc, ax_acc, label_g_acc, acc_hist, "Acc")
+    root.after(100, procesar_datos)
 
-# Crear la ventana principal
-global root
+
+def agregar(hist, xyz):
+    for serie, v in zip(hist, xyz):
+        serie.append(v)
+        if len(serie) > HIST:
+            serie.pop(0)
+
+
+def dibujar(fig, ax, label, hist, nombre):
+    ax.clear()
+    for serie, eje, color in zip(hist, "XYZ", ("blue", "green", "red")):
+        ax.fill_between(range(len(serie)), serie, alpha=0.3, label=f"{eje} {nombre}", color=color)
+    ax.legend(loc="upper left", fontsize=7)
+    ax.autoscale()
+    canvas = FigureCanvasAgg(fig)
+    buf = io.BytesIO()
+    canvas.print_png(buf)
+    buf.seek(0)
+    img = Image.open(buf).resize((label.winfo_width() or 300, label.winfo_height() or 200), Image.LANCZOS)
+    foto = ImageTk.PhotoImage(img)
+    label.config(image=foto)
+    label.image = foto
+
+
+class MapaSeguro(TkinterMapView):
+    """TkinterMapView que crea las imágenes Tk sólo en el hilo principal.
+
+    La librería crea ImageTk.PhotoImage desde hilos secundarios; con Tcl/Tk 9
+    (Python recientes) eso falla y el mapa queda en blanco. Aquí el hilo sólo
+    descarga el PNG y la conversión se hace en el hilo de la interfaz.
+    También se desactiva la precarga masiva de mosaicos (política de OSM).
+    """
+
+    def pre_cache(self):
+        return
+
+    def request_image(self, zoom, x, y, db_cursor=None):
+        try:
+            img = Image.open(self.request_image_from_server(self.tile_server, zoom, x, y))
+            img.load()
+            return img
+        except Exception as e:
+            print(f"No se pudo descargar mosaico {zoom}/{x}/{y}: {e}")
+            return self.empty_tile_image
+
+    def update_canvas_tile_images(self):
+        while self.image_load_queue_results and self.running:
+            (zoom, x, y), canvas_tile, image = self.image_load_queue_results.pop(0)
+            if isinstance(image, Image.Image):
+                image = ImageTk.PhotoImage(image)
+                self.tile_image_cache[f"{zoom}{x}{y}"] = image
+            if zoom == round(self.zoom):
+                canvas_tile.set_image(image)
+        if self.running:
+            self.after(10, self.update_canvas_tile_images)
+
+
+def cerrar(event=None):
+    desconectar()
+    root.destroy()
+
+
+# -------------------------------------------------------------------------------
+# Ventana principal
+# -------------------------------------------------------------------------------
 root = tk.Tk()
-ser = None
-map_widget = None
-xdata = []
-ydata = []
-zdata = []
-xdata2 = []
-ydata2 = []
-zdata2 = []
-xdata3 = []
-ydata3 = []
-zdata3 = []
-queue_grafica1 = queue.Queue()
-queue_grafica2 = queue.Queue()
-queue_grafica3 = queue.Queue()
-# Estado de la simulación
-modo_simulacion = False
-
-# Establecer el tamaño de pantalla completa
-root.attributes('-fullscreen', True)
-
-# Obtener la resolución de pantalla actual
+root.title("J-CANSAT Ground Station")
 screen_width = root.winfo_screenwidth()
 screen_height = root.winfo_screenheight()
-resolucion_actual = (screen_width, screen_height)
+root.geometry(f"{screen_width}x{screen_height}+0+0")
+root.attributes("-fullscreen", True)
+root.update_idletasks()
 
-# Resolución deseada (4K)
-resolucion_4k = (3840, 2160)
+# Fondo
+fondo = Image.open(os.path.join(BASE_DIR, "by.png")).resize((screen_width, screen_height), Image.LANCZOS)
+fondo_foto = ImageTk.PhotoImage(fondo)
+fondo_label = tk.Label(root, image=fondo_foto, bd=0)
+fondo_label.place(x=0, y=0, relwidth=1, relheight=1)
+fondo_label.image = fondo_foto
 
-# -------------------------------------------------------------------------------
-# Configuración de la imagen de fondo
-# -------------------------------------------------------------------------------
-
-# Cargar la imagen de fondo
-background_image = Image.open("by.png")
-background_image = background_image.resize((screen_width, screen_height), Image.LANCZOS)
-background_photo = ImageTk.PhotoImage(background_image)
-
-# Establecer la imagen como fondo
-background_label = tk.Label(root, image=background_photo)
-background_label.place(x=0, y=0, relwidth=1, relheight=1)
-
-# Mantener referencia a la imagen de fondo para evitar garbage collection
-background_label.image = background_photo
-
-# Crear el estilo para mejorar la estética
 style = ttk.Style()
+style.configure("TCombobox", padding=5)
+style.configure("TButton", padding=5)
 
-# Estilo para Combobox
-style.configure('TCombobox', padding=5, relief='flat', background='#ffffff')
+# --- Conexión (arriba a la derecha, sobre el satélite) ---
+x, y, w, h = esc(2520, 50, 260, 70)
+tk.Label(root, text="CONEXIÓN", bg="#0078d7", fg="white",
+         font=("Helvetica", fuente(28), "bold")).place(x=x, y=y, width=w, height=h)
 
-# Estilo para Botón
-style.configure('TButton', padding=5, relief='flat', background='#0078d7', foreground='#0078d7')
+x, y, w, h = esc(2800, 50, 480, 70)
+combobox_puertos = ttk.Combobox(root, style="TCombobox", state="readonly")
+combobox_puertos.place(x=x, y=y, width=w, height=h)
 
-# -------------------------------------------------------------------------------
-# Configuración del cuadro de puertos COM
-# -------------------------------------------------------------------------------
-# Crear el Label para "CONEXIÓN" con estilos mejorados
-label_conexion = tk.Label(root, text="CONEXIÓN", bg="#0078d7", fg="white", font=("Helvetica", 12, "bold"), anchor="center")
-label_conexion.place(x=1450, y=200, width=100, height=30)
-# Crear el Label para mostrar el Temperatura
-label_dato_11 = tk.Label(root, text="", font=("Helvetica", 24, "bold"), bg="#ffffff")
-label_dato_11.place(x=235, y=500)
-# Crear el Label para mostrar el Pressure
-label_dato_10 = tk.Label(root, text="", font=("Helvetica", 24, "bold"), bg="#ffffff")
-label_dato_10.place(x=235, y=710)
-# # Crear el Label para mostrar el Altitud
-label_dato_12 = tk.Label(root, text="", font=("Helvetica", 24, "bold"), bg="#ffffff")
-label_dato_12.place(x=235, y=920)
-# # Crear el Label para mostrar el Battery
-label_dato_15 = tk.Label(root, text="", font=("Helvetica", 24, "bold"), bg="#ffffff")
-label_dato_15.place(x=230, y=1130)  # Ajusta la posición según sea necesario
+x, y, w, h = esc(3300, 50, 300, 70)
+ttk.Button(root, text="Actualizar", command=actualizar_puertos).place(x=x, y=y, width=w, height=h)
 
-# Crear el Combobox para los puertos COM
-combobox_puertos = ttk.Combobox(root, style='TCombobox')
-combobox_puertos.place(x=1550, y=200, width=200, height=30)
+x, y, w, h = esc(3300, 140, 300, 70)
+btn_conectar = ttk.Button(root, text="Conectar", command=conectar)
+btn_conectar.place(x=x, y=y, width=w, height=h)
 
-# Botón para actualizar la lista de puertos COM
-btn_actualizar = ttk.Button(root, text="Actualizar", style='TButton', command=actualizar_puertos)
-btn_actualizar.place(x=1760, y=200, width=100, height=30)
+x, y, w, h = esc(2800, 140, 480, 70)
+btn_simulacion = ttk.Button(root, text="Iniciar Simulación", command=iniciar_simulacion)
+btn_simulacion.place(x=x, y=y, width=w, height=h)
 
-# Botón para conectar al puerto COM seleccionado
-btn_conectar = ttk.Button(root, text="Conectar", style='TButton', command=conectar)
-btn_conectar.place(x=1760, y=240, width=100, height=30)
+x, y, w, h = esc(3300, 230, 300, 70)
+ttk.Button(root, text="Salir (Esc)", command=cerrar).place(x=x, y=y, width=w, height=h)
 
-# Crear el botón para iniciar la simulación
-btn_simulacion = ttk.Button(root, text="Iniciar Simulación", style='TButton', command=iniciar_simulacion)
-btn_simulacion.place(x=1560, y=240, width=150, height=30)
+# --- Datos (panel izquierdo; orden de los íconos del fondo) ---
+def crear_dato(y4k):
+    x, y, w, h = esc(245, y4k, 300, 70)
+    lbl = tk.Label(root, text="--", font=("Helvetica", fuente(36), "bold"), bg="#ffffff")
+    lbl.place(x=x, y=y, width=w, height=h)
+    return lbl
 
-# Inicializar la lista de puertos COM
+label_temp = crear_dato(745)   # termómetro
+label_pres = crear_dato(1065)  # presión
+label_alt = crear_dato(1385)   # altitud
+label_bat = crear_dato(1700)   # batería
+
+# --- Mapa (recuadro grande central) ---
+x, y, w, h = esc(734, 600, 1574, 1416)
+map_widget = MapaSeguro(root, width=w, height=h, corner_radius=0, user_agent=APP_NAME)
+map_widget.place(x=x, y=y)
+map_widget.set_position(LAT_FIJA, LON_FIJA)
+map_widget.set_zoom(ZOOM_FIJO)
+map_widget.set_marker(LAT_FIJA, LON_FIJA, text="CanSat · Valle de Bravo")
+
+x, y, w, h = esc(734, 2030, 1574, 60)
+tk.Label(root, text=f"Valle de Bravo   ·   Lat {LAT_FIJA:.5f}   Lon {LON_FIJA:.5f}",
+         font=("Helvetica", fuente(30), "bold"), bg="#0b1a2e", fg="white", anchor="w"
+         ).place(x=x, y=y, width=w, height=h)
+
+# --- Gráficas (recuadros de la derecha) ---
+def crear_grafica(x4k, y4k, titulo):
+    fig = mpl_fig.Figure(figsize=(4, 3), dpi=100)
+    ax = fig.add_axes([0.1, 0.1, 0.85, 0.85])
+    x, y, w, h = esc(x4k, y4k, 600, 400)
+    lbl = tk.Label(root, bg="white", bd=0)
+    lbl.place(x=x, y=y, width=w, height=h)
+    tk.Label(root, text=titulo, font=("Helvetica", fuente(28), "bold"), bg="#0078d7", fg="white"
+             ).place(x=x, y=y - fuente(28) * 2, width=w, height=fuente(28) * 2)
+    return fig, ax, lbl
+
+fig_mag, ax_mag, label_g_mag = crear_grafica(2460, 1120, "Magnetometer")
+fig_acc, ax_acc, label_g_acc = crear_grafica(3200, 1120, "Accelerometer")
+fig_gyro, ax_gyro, label_g_gyro = crear_grafica(2810, 1550, "Gyroscope")
+
 actualizar_puertos()
-
-# -------------------------------------------------------------------------------
-# Configuración del widget del mapa
-# -------------------------------------------------------------------------------
-
-# Ajustar la posición y tamaño del widget del mapa
-posicion_x, posicion_y, ancho_widget, alto_widget = ajustar_a_resolucion(
-    734, 600, 1574, 1416, resolucion_4k, resolucion_actual
-)
-
-# Crear el widget del mapa con las dimensiones y posición ajustadas
-map_widget = TkinterMapView(root, width=ancho_widget, height=alto_widget, corner_radius=101)
-map_widget.place(x=posicion_x, y=posicion_y)
-
-# Establecer una posición inicial para el mapa en Osaka
-latitud_inicial = 4.645919
-longitud_inicial = -74.058679
-map_widget.set_position(latitud_inicial, longitud_inicial)
-map_widget.set_zoom(10)
-
-# -------------------------------------------------------------------------------
-# Configuración de las gráficas de matplotlib
-# -------------------------------------------------------------------------------
-
-# Crear las figuras de matplotlib
-fig1, ax1 = crear_figura()
-fig2, ax2 = crear_figura()
-fig3, ax3 = crear_figura()
-
-# Crear los Labels para mostrar las imágenes de las gráficas
-pos_x_grafica1, pos_y_grafica1, width_grafica1, height_grafica1 = ajustar_a_resolucion(
-    2460, 1120, 600, 400, resolucion_4k, resolucion_actual
-)
-grafica_label1 = tk.Label(root)
-grafica_label1.place(x=pos_x_grafica1, y=pos_y_grafica1, width=width_grafica1, height=height_grafica1)
-
-pos_x_grafica2, pos_y_grafica2, width_grafica2, height_grafica2 = ajustar_a_resolucion(
-    2450 + 750, 1120, 600, 400, resolucion_4k, resolucion_actual
-)
-grafica_label2 = tk.Label(root)
-grafica_label2.place(x=pos_x_grafica2, y=pos_y_grafica2, width=width_grafica2, height=height_grafica2)
-
-pos_x_grafica3, pos_y_grafica3, width_grafica3, height_grafica3 = ajustar_a_resolucion(
-    2450 + 360, 1110 + 440, 600, 400, resolucion_4k, resolucion_actual
-)
-grafica_label3 = tk.Label(root)
-grafica_label3.place(x=pos_x_grafica3, y=pos_y_grafica3, width=width_grafica3, height=height_grafica3)
-
-# Crear las etiquetas de título para las gráficas con estilos mejorados
-titulo_grafica1 = tk.Label(root, text="Magnetometer", font=("Helvetica", 14, "bold"), bg="#0078d7", fg="white", bd=2, relief="solid", padx=5, pady=5)
-titulo_grafica1.place(x=pos_x_grafica1, y=pos_y_grafica1 - 30, width=width_grafica1, height=30)
-
-titulo_grafica2 = tk.Label(root, text="Accelerometer", font=("Helvetica", 14, "bold"), bg="#0078d7", fg="white", bd=2, relief="solid", padx=5, pady=5)
-titulo_grafica2.place(x=pos_x_grafica2, y=pos_y_grafica2 - 30, width=width_grafica2, height=30)
-
-titulo_grafica3 = tk.Label(root, text="Gyroscope", font=("Helvetica", 14, "bold"), bg="#0078d7", fg="white", bd=2, relief="solid", padx=5, pady=5)
-titulo_grafica3.place(x=pos_x_grafica3, y=pos_y_grafica3 - 30, width=width_grafica3, height=30)
-
-# Crear el Label para mostrar la Temperatura
-pos_x_temp, pos_y_temp, width_temp, height_temp = ajustar_a_resolucion(
-    245, 750, 300, 50, resolucion_4k, resolucion_actual
-)
-label_dato_11 = tk.Label(root, text="", font=("Helvetica", 24, "bold"), bg="#ffffff")
-label_dato_11.place(x=pos_x_temp, y=pos_y_temp, width=width_temp, height=height_temp)
-
-# Crear el Label para mostrar el Pressure
-pos_x_press, pos_y_press, width_press, height_press = ajustar_a_resolucion(
-    245, 1080, 300, 50, resolucion_4k, resolucion_actual
-)
-label_dato_10 = tk.Label(root, text="", font=("Helvetica", 20, "bold"), bg="#ffffff")
-label_dato_10.place(x=pos_x_press, y=pos_y_press, width=width_press, height=height_press)
-
-# Crear el Label para mostrar la Altitud
-pos_x_alt, pos_y_alt, width_alt, height_alt = ajustar_a_resolucion(
-    245, 1410, 300, 50, resolucion_4k, resolucion_actual
-)
-label_dato_12 = tk.Label(root, text="", font=("Helvetica", 24, "bold"), bg="#ffffff")
-label_dato_12.place(x=pos_x_alt, y=pos_y_alt, width=width_alt, height=height_alt)
-
-# Crear el Label para mostrar el Battery
-pos_x_batt, pos_y_batt, width_batt, height_batt = ajustar_a_resolucion(
-    245, 1720, 300, 50, resolucion_4k, resolucion_actual
-)
-label_dato_15 = tk.Label(root, text="", font=("Helvetica", 24, "bold"), bg="#ffffff")
-label_dato_15.place(x=pos_x_batt, y=pos_y_batt, width=width_batt, height=height_batt)
-
-
-# -------------------------------------------------------------------------------
-# Iniciar la animación
-# -------------------------------------------------------------------------------
-
-root.after(0, update_grafica1)
-root.after(0, update_grafica2)
-root.after(0, update_grafica3)
-
-# -------------------------------------------------------------------------------
-# Configuración de etiquetas de los ejes
-# -------------------------------------------------------------------------------
-
-# etiqueta_tiempo = tk.Label(root, text="Tiempo")
-# etiqueta_tiempo.place(x=pos_x_grafica1 + (width_grafica1 // 2), y=pos_y_grafica1 + height_grafica1 - 50, anchor="center")
-
-# etiqueta_posicion = tk.Label(root, text="Posición")
-# etiqueta_posicion.place(x=pos_x_grafica1 + 100, y=pos_y_grafica1 + (height_grafica1 // 2), anchor="e")
-
-# -------------------------------------------------------------------------------
-# Enlazar la tecla ESC a la función de cerrar y ejecutar el main loop
-# -------------------------------------------------------------------------------
-
 root.bind("<Escape>", cerrar)
-
-# Main loop
+root.protocol("WM_DELETE_WINDOW", cerrar)
+root.after(100, procesar_datos)
 root.mainloop()
